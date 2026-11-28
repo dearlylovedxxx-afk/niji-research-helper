@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube にじさんじ サイドバー
 // @namespace    marina.youtube.nijisanji.sidebar
-// @version      0.4.1
+// @version      0.4.2
 // @description  にじさんじをデビュー期別に表示。公開配信中は赤リングとLIVE印、卒業済はアーカイブ確認後に表示。
 // @match        https://www.youtube.com/*
 // @match        https://youtube.com/*
@@ -1020,6 +1020,10 @@
   let liveHubPreviewGeneration=0;
   let liveHubPreviewStatus=null;
   let liveHubActiveCleanup=null;
+  let liveHubTimingGeneration=0;
+  const liveHubStartCache=new Map();
+  const LIVE_HUB_START_CACHE_MS=30*60*1000;
+  const LIVE_HUB_START_CONCURRENCY=4;
   const LIVE_HUB_WATCH_TIMEOUT_MS=18000;
   const LIVE_HUB_WATCH_CHECK_MS=200;
 
@@ -1045,6 +1049,83 @@
   function liveHubViewerCount(value) {
     const m=String(value||'').match(/(?:現在同接|同時接続数|同時視聴者数|Concurrent viewers)\s*[：:]?\s*([0-9,]+)/i);
     return m?Number(m[1].replace(/,/g,'')):null;
+  }
+  function liveHubStartTimestampFromHtml(html) {
+    const source=String(html||'');
+    const patterns=[
+      /"startTimestamp"\s*:\s*"([^"]+)"/,
+      /\\?"startTimestamp\\?"\s*:\s*\\?"([^"\\]+)\\?"/
+    ];
+    for(const re of patterns){
+      const m=source.match(re);
+      if(!m)continue;
+      const value=Date.parse(m[1]);
+      if(Number.isFinite(value))return value;
+    }
+    return 0;
+  }
+  async function liveHubStartTime(videoId) {
+    const cached=liveHubStartCache.get(videoId);
+    if(cached && Date.now()-cached.at<LIVE_HUB_START_CACHE_MS)return cached.start;
+    try{
+      const url=new URL('/watch',location.origin);
+      url.searchParams.set('v',videoId);
+      const response=await fetch(url.href,{
+        method:'GET',credentials:'include',redirect:'follow',cache:'no-store',
+        headers:{Accept:'text/html,application/xhtml+xml'}
+      });
+      if(!response.ok)throw new Error('HTTP '+response.status);
+      const start=liveHubStartTimestampFromHtml(await response.text());
+      liveHubStartCache.set(videoId,{start,at:Date.now()});
+      return start;
+    }catch(error){
+      console.debug('[Niji LIVE][start time]',videoId,error);
+      liveHubStartCache.set(videoId,{start:0,at:Date.now()});
+      return 0;
+    }
+  }
+  function liveHubElapsedText(start,now=Date.now()) {
+    if(!start)return '';
+    const minutes=Math.max(0,Math.floor((now-start)/60000));
+    if(minutes<60)return minutes+'分';
+    const hours=Math.floor(minutes/60),mins=minutes%60;
+    if(hours<24)return hours+'時間'+(mins?mins+'分':'');
+    const days=Math.floor(hours/24),rest=hours%24;
+    return days+'日'+(rest?rest+'時間':'')+(mins?mins+'分':'');
+  }
+  function liveHubTimingText(item) {
+    if(item.startLoading)return '開始時刻を取得中…';
+    if(!item.startTime)return '開始時刻 —';
+    const started=new Date(item.startTime).toLocaleTimeString('ja-JP',{
+      hour:'2-digit',minute:'2-digit',hour12:false
+    });
+    return started+'開始 ・ '+liveHubElapsedText(item.startTime)+'配信中';
+  }
+  function liveHubRefreshTimingLabels() {
+    if(!liveHub)return;
+    const byId=new Map(liveHubCards.map(item=>[item.id,item]));
+    for(const node of liveHub.querySelectorAll('.nh-timing[data-video-id]')){
+      const item=byId.get(node.dataset.videoId);
+      if(item)node.textContent=liveHubTimingText(item);
+    }
+  }
+  async function liveHubEnrichStartTimes(items,generation) {
+    let index=0;
+    for(const item of items)item.startLoading=true;
+    const workers=Array.from({length:Math.min(LIVE_HUB_START_CONCURRENCY,items.length)},async()=>{
+      while(index<items.length){
+        const item=items[index++];
+        const start=await liveHubStartTime(item.id);
+        if(generation!==liveHubTimingGeneration)return;
+        item.startTime=start||0;
+        item.startLoading=false;
+        liveHubRefreshTimingLabels();
+      }
+    });
+    await Promise.allSettled(workers);
+    if(generation!==liveHubTimingGeneration)return;
+    for(const item of items)item.startLoading=false;
+    liveHubRefreshTimingLabels();
   }
   function liveHubFindCard(link) {
     let node=link;
@@ -1136,6 +1217,8 @@
       liveHubCards=jp.sort((a,b)=>(b.viewers??-1)-(a.viewers??-1));
       liveHubMatched=jp.length;
       liveHubLastAt=Date.now();
+      const timingGeneration=++liveHubTimingGeneration;
+      void liveHubEnrichStartTimes(liveHubCards,timingGeneration);
     }catch(err){
       liveHubError=String(err?.message||err);
       // Avoid displaying stale streams as if they were presently live.
@@ -1175,6 +1258,7 @@
       '#'+LIVE_HUB_ID+' .nh-details{min-width:0;flex:1}',
       '#'+LIVE_HUB_ID+' .nh-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.4;font-weight:600;font-size:14px;color:inherit;text-decoration:none}',
       '#'+LIVE_HUB_ID+' .nh-channel{color:var(--yt-spec-text-secondary,#666);margin-top:5px;font-size:12px}',
+      '#'+LIVE_HUB_ID+' .nh-timing{color:var(--yt-spec-text-secondary,#666);margin-top:4px;font-size:12px;font-variant-numeric:tabular-nums}',
       '#'+LIVE_HUB_ID+' .nh-note{padding:26px 18px;border-radius:12px;background:var(--yt-spec-10-percent-layer,rgba(127,127,127,.08));color:var(--yt-spec-text-secondary,#666);line-height:1.8}',
       '@media(max-width:1250px){#'+LIVE_HUB_ID+' .nh-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}',
       '@media(max-width:760px){#'+LIVE_HUB_ID+'{top:0!important;left:0!important;right:0!important;bottom:0!important;z-index:2147483000!important}#'+LIVE_HUB_ID+' .nh-wrap{padding:calc(16px + env(safe-area-inset-top,0px)) 12px calc(40px + env(safe-area-inset-bottom,0px))}#'+LIVE_HUB_ID+' .nh-grid{grid-template-columns:1fr}#'+LIVE_HUB_ID+' h1{font-size:20px}}'
@@ -1391,7 +1475,9 @@
     const words=el('div','nh-details');
     const title=el('a','nh-title',item.title);
     title.href=item.url;
-    words.append(title,el('div','nh-channel',item.liver.name));
+    const timing=el('div','nh-timing',liveHubTimingText(item));
+    timing.dataset.videoId=item.id;
+    words.append(title,el('div','nh-channel',item.liver.name),timing);
     details.append(words);card.append(details);
     return card;
   }
@@ -1737,6 +1823,7 @@
   setInterval(()=>{
     queueVisibleLiveChecks();
     if(state.open && [...liveChecks.values()].some(x=>x.live && Date.now()-x.checkedAt>=LIVE_DISPLAY_TTL_MS))render();
+    if(liveHubActive())liveHubRefreshTimingLabels();
   },60*1000);
   setInterval(()=>{
     if(liveHubActive()&&document.visibilityState==='visible'&&
