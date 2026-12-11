@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Niji Research Helper
 // @namespace    niji-pov-helper
-// @version      1.0.137
+// @version      1.0.138
 // @updateURL    https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.meta.js
 // @downloadURL  https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.user.js
 // @description  comment2434 と YouTube をつなぐ調査支援ツール。IndexedDB蓄積、Holodexの429待機制御、Wiki照合状況の見える化でアーカイブ調査を安定化します。
@@ -10,14 +10,19 @@
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
 // @match        https://youtube.com/*
+// @match        https://www.twitch.tv/*
+// @match        https://twitch.tv/*
 // @grant        GM.getValue
 // @grant        GM.setValue
+// @grant        GM.addValueChangeListener
+// @grant        GM.removeValueChangeListener
 // @grant        GM.addStyle
 // @grant        GM.xmlHttpRequest
 // @grant        GM.xmlhttpRequest
 // @grant        GM.openInTab
 // @connect      holodex.net
 // @connect      www.googleapis.com
+// @connect      gql.twitch.tv
 // @connect      wikiwiki.jp
 // @connect      niji-research-backup.dearlylovedxxx.workers.dev
 // @run-at       document-idle
@@ -52,7 +57,7 @@
       })()
     : null;
 
-  const VERSION = '1.0.137';
+  const VERSION = '1.0.138';
   const API = 'https://holodex.net/api/v2';
   const KEY_API = 'npf_holodex_api_key';
   const KEY_YT_API = 'npf_youtube_api_key_local_v1'; // GM local cache; Niji Cloud shares only the separately encrypted v2 credentials
@@ -6466,16 +6471,18 @@
   }
 
   function youtubeLiveClockEmit(kind, fields = {}) {
+    const message = {
+      app: 'nrh-liveclock-v1', kind, sender: youtubeLiveClockTabs.tabId,
+      platform:'youtube', videoId: currentYoutubeVideoId() || '', at: Date.now(), ...fields,
+    };
     const channel = youtubeLiveClockTabs.channel;
-    if (!channel) return;
-    try {
-      channel.postMessage({
-        app: 'nrh-liveclock-v1', kind, sender: youtubeLiveClockTabs.tabId,
-        videoId: currentYoutubeVideoId() || '', at: Date.now(), ...fields,
-      });
-    } catch (error) {
-      console.debug('[NRH][LiveClock broadcast]', String(error?.message || error));
+    if (channel) {
+      try { channel.postMessage(message); }
+      catch (error) {
+        console.debug('[NRH][LiveClock broadcast]', String(error?.message || error));
+      }
     }
+    liveClockBridgeEmit(message);
   }
 
   function youtubeLiveClockIsMarked() {
@@ -6484,7 +6491,7 @@
   }
 
   function youtubeLiveClockAnnounce() {
-    if (!youtubeLiveClockTabs.channel) return;
+    if (!liveClockTransportReady(youtubeLiveClockTabs.channel)) return;
     youtubeLiveClockEmit('presence', {
       marked: youtubeLiveClockIsMarked(),
       startMs: youtubeBroadcastClock.videoId === currentYoutubeVideoId()
@@ -6532,7 +6539,7 @@
     }
     if (mark) {
       mark.textContent = marked ? '✅ このタブの同期対象を解除' : '🔗 このタブを同期対象にする';
-      mark.disabled = !stateLc.channel || !streamReady;
+      mark.disabled = !liveClockTransportReady(stateLc.channel) || !streamReady;
     }
     if (sync) {
       sync.disabled = !stateLc.channel || !marked || !streamReady || !clockReady;
@@ -6540,7 +6547,7 @@
       sync.title = '手動同期。同期対象ONのタブはタイムスタンプ・シークバー操作後も自動同期します';
     }
     if (note) {
-      note.textContent = !stateLc.channel ? 'タブ間通信に非対応のブラウザです'
+      note.textContent = !liveClockTransportReady(stateLc.channel) ? 'タブ間通信に非対応のブラウザです'
         : (marked ? 'このタブは同期対象' : 'このタブは未選択') +
           ' ／ 他の同期対象 ' + peerCount + 'タブ' +
           (!clockReady ? ' ／ 配信開始時刻の取得待ち' : '') +
@@ -6554,7 +6561,7 @@
 
   function youtubeLiveClockMarkToggle() {
     const stateLc = youtubeLiveClockTabs;
-    if (!stateLc.channel) return toast('このブラウザではタブ間通信が利用できません');
+    if (!liveClockTransportReady(stateLc.channel)) return toast('このブラウザではタブ間通信が利用できません');
     if (youtubeLiveClockIsMarked()) {
       stateLc.markedVideoId = '';
       clearTimeout(stateLc.autoSeekTimer);
@@ -6627,7 +6634,7 @@
   function youtubeLiveClockOnSeeked(event) {
     const video=event?.currentTarget;
     const stateLc=youtubeLiveClockTabs;
-    if(!stateLc.channel || !youtubeLiveClockIsMarked() ||
+    if(!liveClockTransportReady(stateLc.channel) || !youtubeLiveClockIsMarked() ||
        document.hidden || video!==youtubeVideoElement() ||
        youtubeLiveClockIsSuppressedSeek(video))return;
     const videoId=currentYoutubeVideoId();
@@ -6637,7 +6644,7 @@
     let attempts=0;
     const send=()=>{
       stateLc.autoSeekTimer=0;
-      if(!stateLc.channel || !youtubeLiveClockIsMarked() ||
+      if(!liveClockTransportReady(stateLc.channel) || !youtubeLiveClockIsMarked() ||
          currentYoutubeVideoId()!==videoId || youtubeVideoElement()!==video ||
          document.hidden || youtubeLiveClockIsSuppressedSeek(video))return;
       if(youtubeLiveClockSyncFromThisTab({automatic:true}))return;
@@ -6691,64 +6698,77 @@
     }
   }
 
-  function youtubeLiveClockInitialize() {
-    const stateLc = youtubeLiveClockTabs;
-    if (stateLc.channel || stateLc.tick) return;
-    if (typeof BroadcastChannel !== 'function') {
-      youtubeLiveClockStatus('BroadcastChannelに非対応');
-      return;
-    }
-    try {
-      stateLc.channel = new BroadcastChannel('niji-research-helper-liveclock-v1');
-      stateLc.channel.addEventListener('message', event => {
-        const msg = event.data;
-        if (!msg || msg.app !== 'nrh-liveclock-v1' ||
-            msg.sender === stateLc.tabId || typeof msg.sender !== 'string') return;
-        if (msg.kind === 'hello') {
-          youtubeLiveClockAnnounce();
-        } else if (msg.kind === 'presence') {
-          stateLc.peers.set(msg.sender, {
-            at: Date.now(), marked: msg.marked === true,
-            videoId: String(msg.videoId || '').slice(0, 30),
-          });
-          youtubeLiveClockRefresh();
-        } else if (msg.kind === 'sync') {
-          youtubeLiveClockReceiveSync(msg);
-        }
+  function youtubeLiveClockHandleMessage(msg) {
+    const stateLc=youtubeLiveClockTabs;
+    if (!msg || msg.app !== 'nrh-liveclock-v1' ||
+        msg.sender === stateLc.tabId || typeof msg.sender !== 'string') return;
+    if (msg.kind === 'hello') {
+      youtubeLiveClockAnnounce();
+    } else if (msg.kind === 'presence') {
+      stateLc.peers.set(msg.sender, {
+        at: Date.now(), marked: msg.marked === true,
+        platform:String(msg.platform||'').slice(0,16),
+        videoId: String(msg.videoId || '').slice(0, 48),
       });
-      stateLc.tick = setInterval(() => {
-        youtubeLiveClockRefresh();
-        if (youtubeLiveClockIsMarked()) youtubeLiveClockAnnounce();
-      }, 2500);
-      if (!stateLc.lifecycleAttached) {
-        stateLc.lifecycleAttached = true;
-        document.addEventListener('visibilitychange', () => {
-          if (!document.hidden) { youtubeLiveClockAnnounce(); youtubeLiveClockRefresh(); }
-        });
-        window.addEventListener('pagehide', () => {
-          stateLc.markedVideoId = '';
-          clearTimeout(stateLc.autoSeekTimer);
-          stateLc.autoSeekTimer = 0;
-          stateLc.suppressedSeek = null;
-          youtubeLiveClockAnnounce();
-          stateLc.channel?.close();
-          stateLc.channel = null;
-          clearInterval(stateLc.tick);
-          stateLc.tick = null;
-        });
-        window.addEventListener('pageshow', event => {
-          if (event.persisted && !stateLc.channel) youtubeLiveClockInitialize();
-        });
-      }
-      youtubeLiveClockEmit('hello');
-    } catch (error) {
-      stateLc.channel = null;
-      youtubeLiveClockStatus('タブ間通信を開始できません');
-      console.debug('[NRH][LiveClock setup]', String(error?.message || error));
+      youtubeLiveClockRefresh();
+    } else if (msg.kind === 'sync') {
+      youtubeLiveClockReceiveSync(msg);
     }
-    youtubeLiveClockRefresh();
   }
 
+  function youtubeLiveClockInitialize() {
+    const stateLc = youtubeLiveClockTabs;
+    if (stateLc.tick) return;
+
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        stateLc.channel = new BroadcastChannel('niji-research-helper-liveclock-v1');
+        stateLc.channel.addEventListener('message', event => youtubeLiveClockHandleMessage(event.data));
+      } catch (error) {
+        stateLc.channel = null;
+        console.debug('[NRH][LiveClock BroadcastChannel setup]', String(error?.message || error));
+      }
+    }
+
+    void liveClockBridgeStart(youtubeLiveClockHandleMessage).then(ok => {
+      if (ok) {
+        youtubeLiveClockEmit('hello');
+        youtubeLiveClockRefresh();
+      }
+    });
+
+    stateLc.tick = setInterval(() => {
+      youtubeLiveClockRefresh();
+      if (youtubeLiveClockIsMarked()) youtubeLiveClockAnnounce();
+    }, 2500);
+
+    if (!stateLc.lifecycleAttached) {
+      stateLc.lifecycleAttached = true;
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) { youtubeLiveClockAnnounce(); youtubeLiveClockRefresh(); }
+      });
+      window.addEventListener('pagehide', () => {
+        stateLc.markedVideoId = '';
+        clearTimeout(stateLc.autoSeekTimer);
+        stateLc.autoSeekTimer = 0;
+        stateLc.suppressedSeek = null;
+        youtubeLiveClockAnnounce();
+        stateLc.channel?.close();
+        stateLc.channel = null;
+        clearInterval(stateLc.tick);
+        stateLc.tick = null;
+      });
+      window.addEventListener('pageshow', event => {
+        if (event.persisted && !stateLc.tick) youtubeLiveClockInitialize();
+      });
+    }
+
+    if (!stateLc.channel && !liveClockBridgeCapable())
+      youtubeLiveClockStatus('タブ間通信に非対応');
+
+    youtubeLiveClockEmit('hello');
+    youtubeLiveClockRefresh();
+  }
 
   // Tiny, hover-only LiveClock toolbar. The engine beneath it always converts
   // archive positions to actual broadcast wall-clock instants using startMs.
@@ -14189,7 +14209,523 @@ e.el.classList.toggle('npf-r-hidden', !show);
     }
   }
 
+
+  // ---------- Cross-origin LiveClock transport / Twitch VOD ----------
+  const LIVE_CLOCK_BRIDGE_KEY='nrh-liveclock-cross-origin-v1';
+  const liveClockBridge={
+    ready:false,starting:null,listenerId:null,handlers:new Set(),
+    pollTimer:0,lastNonce:''
+  };
+
+  function liveClockBridgeCapable() {
+    return typeof GM!=='undefined' &&
+      typeof GM.setValue==='function' && typeof GM.getValue==='function';
+  }
+
+  function liveClockTransportReady(channel=null) {
+    return !!channel || liveClockBridge.ready;
+  }
+
+  function liveClockBridgeDispatch(value) {
+    if(!value || typeof value!=='object')return;
+    const nonce=String(value.bridgeNonce||'');
+    if(nonce && nonce===liveClockBridge.lastNonce)return;
+    if(nonce)liveClockBridge.lastNonce=nonce;
+    for(const handler of liveClockBridge.handlers){
+      try{handler(value);}catch(error){
+        console.debug('[NRH][LiveClock bridge handler]',String(error?.message||error));
+      }
+    }
+  }
+
+  async function liveClockBridgeStart(handler) {
+    if(typeof handler==='function')liveClockBridge.handlers.add(handler);
+    if(liveClockBridge.ready)return true;
+    if(liveClockBridge.starting)return liveClockBridge.starting;
+    liveClockBridge.starting=(async()=>{
+      if(!liveClockBridgeCapable())return false;
+      try{
+        if(typeof GM.addValueChangeListener==='function'){
+          liveClockBridge.listenerId=await GM.addValueChangeListener(
+            LIVE_CLOCK_BRIDGE_KEY,
+            (_key,_oldValue,newValue,remote)=>{
+              if(remote)liveClockBridgeDispatch(newValue);
+            }
+          );
+          liveClockBridge.ready=true;
+          return true;
+        }
+        let initial=null;
+        try{initial=await GM.getValue(LIVE_CLOCK_BRIDGE_KEY,null);}catch{}
+        liveClockBridge.lastNonce=String(initial?.bridgeNonce||'');
+        liveClockBridge.pollTimer=setInterval(async()=>{
+          try{
+            const value=await GM.getValue(LIVE_CLOCK_BRIDGE_KEY,null);
+            if(value?.bridgeNonce && value.bridgeNonce!==liveClockBridge.lastNonce)
+              liveClockBridgeDispatch(value);
+          }catch{}
+        },700);
+        liveClockBridge.ready=true;
+        return true;
+      }catch(error){
+        console.debug('[NRH][LiveClock bridge setup]',String(error?.message||error));
+        return false;
+      }
+    })();
+    const ok=await liveClockBridge.starting;
+    liveClockBridge.starting=null;
+    return ok;
+  }
+
+  function liveClockBridgeEmit(message) {
+    if(!liveClockBridge.ready || !message || typeof message!=='object')return;
+    const value={
+      ...message,
+      bridgeNonce:String(message.sender||'')+'-'+Date.now()+'-'+Math.random().toString(36).slice(2,9)
+    };
+    liveClockBridge.lastNonce=value.bridgeNonce;
+    Promise.resolve(GM.setValue(LIVE_CLOCK_BRIDGE_KEY,value)).catch(error=>
+      console.debug('[NRH][LiveClock bridge send]',String(error?.message||error)));
+  }
+
+  function isTwitchHost() {
+    return /(^|\.)twitch\.tv$/i.test(location.hostname) && !/^clips\./i.test(location.hostname);
+  }
+
+  function currentTwitchVideoId() {
+    if(!isTwitchHost())return '';
+    const m=location.pathname.match(/^\/(?:videos\/|v\/|[^/]+\/videos\/|[^/]+\/v\/)(\d+)(?:\/|$)/i);
+    return m?m[1]:'';
+  }
+
+  function twitchVideoElement() {
+    const videos=[...document.querySelectorAll('video')];
+    if(!videos.length)return null;
+    const playing=videos.find(v=>!v.paused&&v.readyState>=1);
+    if(playing)return playing;
+    const visible=videos.find(v=>{
+      const r=v.getBoundingClientRect();
+      return r.width>260&&r.height>140;
+    });
+    return visible||videos[0];
+  }
+
+  const TWITCH_GQL_CLIENT_ID='kimne78kx3ncx6brgo4mv6wki5h1ko';
+  const TWITCH_LC_CORRECTIONS_KEY='nrh-liveclock-twitch-corrections-v1';
+  const twitchLiveClock={
+    tabId:'nrh-tw-'+Math.random().toString(36).slice(2)+'-'+Date.now(),
+    videoId:'',markedVideoId:'',startMs:null,metaSource:'',broadcastType:'',
+    metadataBusy:false,lastMetadataAt:0,boundVideo:null,peers:new Map(),
+    status:'',lastSyncToken:'',suppressedSeek:null,autoSeekTimer:0,
+    pendingSync:null,tick:null
+  };
+
+  function twitchCorrection(videoId=currentTwitchVideoId()) {
+    if(!/^\d+$/.test(String(videoId||'')))return 0;
+    try{
+      const values=JSON.parse(localStorage.getItem(TWITCH_LC_CORRECTIONS_KEY)||'{}');
+      const n=Number(values?.[videoId]?.offset||0);
+      return Number.isFinite(n)&&Math.abs(n)<=3600?Math.round(n*1000)/1000:0;
+    }catch{return 0;}
+  }
+
+  function twitchSaveCorrection(videoId,offset) {
+    if(!/^\d+$/.test(String(videoId||'')))return;
+    const safe=Math.max(-3600,Math.min(3600,Math.round(Number(offset||0)*1000)/1000));
+    if(!Number.isFinite(safe))return;
+    try{
+      const values=JSON.parse(localStorage.getItem(TWITCH_LC_CORRECTIONS_KEY)||'{}');
+      const next=values&&typeof values==='object'&&!Array.isArray(values)?values:{};
+      next[videoId]={offset:safe,updatedAt:Date.now()};
+      const rows=Object.entries(next)
+        .filter(([id,row])=>/^\d+$/.test(id)&&Number.isFinite(Number(row?.offset)))
+        .sort((a,b)=>Number(b[1]?.updatedAt||0)-Number(a[1]?.updatedAt||0))
+        .slice(0,120);
+      localStorage.setItem(TWITCH_LC_CORRECTIONS_KEY,JSON.stringify(Object.fromEntries(rows)));
+    }catch{}
+  }
+
+  function twitchSuppressSeek(video,target) {
+    twitchLiveClock.suppressedSeek={video,target,until:Date.now()+2400};
+  }
+
+  function twitchIsSuppressedSeek(video) {
+    const row=twitchLiveClock.suppressedSeek;
+    return !!(row&&row.video===video&&Date.now()<row.until&&
+      Number.isFinite(video?.currentTime)&&Math.abs(video.currentTime-row.target)<1.5);
+  }
+
+  function twitchAdjustCorrection(delta=0,reset=false) {
+    const id=currentTwitchVideoId(),video=twitchVideoElement();
+    if(!id||!video||!Number.isFinite(video.currentTime))return;
+    const old=twitchCorrection(id);
+    const next=reset?0:Math.max(-3600,Math.min(3600,old+delta));
+    twitchSaveCorrection(id,next);
+    const change=next-old;
+    if(Math.abs(change)>0.0001){
+      const target=Math.max(0,Math.min(Number.isFinite(video.duration)?video.duration:Infinity,
+        video.currentTime+change));
+      twitchSuppressSeek(video,target);
+      try{video.currentTime=target;}catch{}
+    }
+    twitchLiveClockRefreshUi();
+  }
+
+  async function twitchResolveStart(videoId=currentTwitchVideoId()) {
+    const stateTw=twitchLiveClock;
+    if(!videoId||stateTw.videoId!==videoId||stateTw.metadataBusy)return;
+    if(Number.isFinite(stateTw.startMs))return;
+    if(Date.now()-stateTw.lastMetadataAt<15000)return;
+    stateTw.lastMetadataAt=Date.now();
+    stateTw.metadataBusy=true;
+    stateTw.status='Twitchの実配信開始時刻を取得中…';
+    twitchLiveClockRefreshUi();
+    try{
+      const query='query NRHVideo { video(id: "'+videoId+'") {'+
+        ' id createdAt recordedAt publishedAt broadcastType lengthSeconds } }';
+      const res=await gmRequest({
+        method:'POST',url:'https://gql.twitch.tv/gql',
+        headers:{
+          'Client-ID':TWITCH_GQL_CLIENT_ID,
+          'Content-Type':'application/json',
+          'Accept':'application/json'
+        },
+        data:JSON.stringify({query}),responseType:'text',timeout:15000
+      });
+      if(Number(res?.status||0)<200||Number(res?.status||0)>=300)
+        throw new Error('HTTP '+String(res?.status||0));
+      let body={};
+      try{body=JSON.parse(res.responseText||res.response||'{}');}
+      catch{throw new Error('JSON解析失敗');}
+      const row=body?.data?.video;
+      if(!row||String(row.id||'')!==videoId)throw new Error('VOD情報なし');
+      const type=String(row.broadcastType||'').toUpperCase();
+      stateTw.broadcastType=type;
+      if(type && type!=='ARCHIVE')
+        throw new Error(type==='HIGHLIGHT'?'ハイライトは未対応':'過去配信VODではありません');
+      const raw=row.recordedAt||row.createdAt;
+      const ms=Date.parse(String(raw||''));
+      if(!Number.isFinite(ms)||ms<Date.UTC(2010,0,1)||ms>Date.now()+60000)
+        throw new Error('開始時刻が不正');
+      if(stateTw.videoId!==videoId)return;
+      stateTw.startMs=ms;
+      stateTw.metaSource=row.recordedAt?'Twitch recordedAt':'Twitch createdAt';
+      stateTw.status='実配信開始時刻を取得しました';
+      const pending=stateTw.pendingSync;
+      stateTw.pendingSync=null;
+      if(pending&&stateTw.markedVideoId===videoId)twitchLiveClockReceiveSync(pending);
+    }catch(error){
+      if(stateTw.videoId===videoId){
+        stateTw.startMs=null;
+        stateTw.status='開始時刻を取得できません：'+String(error?.message||error);
+      }
+    }finally{
+      stateTw.metadataBusy=false;
+      twitchLiveClockRefreshUi();
+    }
+  }
+
+  function twitchLiveClockIsMarked() {
+    const id=currentTwitchVideoId();
+    return !!id&&twitchLiveClock.markedVideoId===id;
+  }
+
+  function twitchLiveClockEmit(kind,fields={}) {
+    if(!liveClockBridge.ready)return;
+    liveClockBridgeEmit({
+      app:'nrh-liveclock-v1',kind,sender:twitchLiveClock.tabId,
+      platform:'twitch',videoId:currentTwitchVideoId()||'',at:Date.now(),...fields
+    });
+  }
+
+  function twitchLiveClockAnnounce() {
+    if(!liveClockBridge.ready)return;
+    twitchLiveClockEmit('presence',{
+      marked:twitchLiveClockIsMarked(),
+      startMs:twitchLiveClock.videoId===currentTwitchVideoId()?twitchLiveClock.startMs:null
+    });
+  }
+
+  function twitchLiveClockPeerCount() {
+    let count=0;const now=Date.now();
+    for(const [id,peer] of twitchLiveClock.peers){
+      if(now-peer.at>12000){twitchLiveClock.peers.delete(id);continue;}
+      if(peer.marked)count++;
+    }
+    return count;
+  }
+
+  function twitchLiveClockSyncFromThisTab({automatic=false}={}) {
+    const stateTw=twitchLiveClock;
+    if(!twitchLiveClockIsMarked()){
+      if(!automatic)stateTw.status='先にこのTwitchタブを同期対象にしてください';
+      twitchLiveClockRefreshUi();return false;
+    }
+    const id=currentTwitchVideoId(),video=twitchVideoElement();
+    if(!id||!video||!Number.isFinite(video.currentTime)||!Number.isFinite(stateTw.startMs)){
+      if(!automatic){
+        stateTw.status='配信開始時刻を取得できていません';
+        void twitchResolveStart(id);
+        twitchLiveClockRefreshUi();
+      }
+      return false;
+    }
+    const wallMs=stateTw.startMs+(video.currentTime-twitchCorrection(id))*1000;
+    twitchLiveClockEmit('sync',{
+      token:stateTw.tabId+'-'+Date.now()+'-'+Math.random().toString(36).slice(2,8),
+      wallMs,sourcePlaying:!video.paused,
+      sourceRate:Number.isFinite(video.playbackRate)?video.playbackRate:1
+    });
+    stateTw.status=(automatic?'再生位置の変更を自動同期しました':'このTwitchタブを基準に同期しました')+
+      ' ／ 他 '+twitchLiveClockPeerCount()+'タブ';
+    twitchLiveClockRefreshUi();
+    return true;
+  }
+
+  function twitchLiveClockReceiveSync(message) {
+    const stateTw=twitchLiveClock;
+    if(!twitchLiveClockIsMarked()||stateTw.lastSyncToken===message.token)return;
+    if(typeof message.token!=='string'||message.token.length>150)return;
+    const now=Date.now(),wallMs=Number(message.wallMs);
+    if(!Number.isFinite(wallMs)||wallMs<Date.UTC(2010,0,1)||
+       wallMs>now+86400000||Math.abs(now-Number(message.at))>30000)return;
+    if(!Number.isFinite(stateTw.startMs)){
+      stateTw.pendingSync=message;
+      stateTw.status='開始時刻の取得後に同期します';
+      void twitchResolveStart();
+      twitchLiveClockRefreshUi();
+      return;
+    }
+    const video=twitchVideoElement(),id=currentTwitchVideoId();
+    if(!video||!Number.isFinite(video.duration)||video.duration<=0)return;
+    const elapsedMs=message.sourcePlaying
+      ?Math.max(0,Math.min(2000,now-Number(message.at)))*
+        (Number.isFinite(message.sourceRate)?Math.max(.25,Math.min(4,message.sourceRate)):1)
+      :0;
+    const target=(wallMs+elapsedMs-stateTw.startMs)/1000+twitchCorrection(id);
+    if(!Number.isFinite(target)||target<0||target>video.duration){
+      stateTw.status='同期範囲外：その実時刻はこのTwitch VODにありません';
+      twitchLiveClockRefreshUi();return;
+    }
+    stateTw.lastSyncToken=message.token;
+    twitchSuppressSeek(video,target);
+    clearTimeout(stateTw.autoSeekTimer);stateTw.autoSeekTimer=0;
+    try{
+      video.currentTime=target;
+      stateTw.status='同期しました：'+formatClock(target);
+    }catch{
+      stateTw.status='Twitchの再生位置を変更できませんでした';
+    }
+    twitchLiveClockRefreshUi();
+  }
+
+  function twitchLiveClockHandleMessage(msg) {
+    const stateTw=twitchLiveClock;
+    if(!msg||msg.app!=='nrh-liveclock-v1'||
+       msg.sender===stateTw.tabId||typeof msg.sender!=='string')return;
+    if(msg.kind==='hello'){
+      twitchLiveClockAnnounce();
+    }else if(msg.kind==='presence'){
+      stateTw.peers.set(msg.sender,{
+        at:Date.now(),marked:msg.marked===true,
+        platform:String(msg.platform||'').slice(0,16),
+        videoId:String(msg.videoId||'').slice(0,48)
+      });
+      twitchLiveClockRefreshUi();
+    }else if(msg.kind==='sync'){
+      twitchLiveClockReceiveSync(msg);
+    }
+  }
+
+  function twitchLiveClockOnSeeked(event) {
+    const video=event?.currentTarget,stateTw=twitchLiveClock;
+    if(!liveClockBridge.ready||!twitchLiveClockIsMarked()||document.hidden||
+       video!==twitchVideoElement()||twitchIsSuppressedSeek(video))return;
+    const id=currentTwitchVideoId();
+    clearTimeout(stateTw.autoSeekTimer);
+    let attempts=0;
+    const send=()=>{
+      stateTw.autoSeekTimer=0;
+      if(!liveClockBridge.ready||!twitchLiveClockIsMarked()||
+         currentTwitchVideoId()!==id||twitchVideoElement()!==video||
+         document.hidden||twitchIsSuppressedSeek(video))return;
+      if(twitchLiveClockSyncFromThisTab({automatic:true}))return;
+      if(++attempts<7)stateTw.autoSeekTimer=setTimeout(send,550);
+    };
+    stateTw.autoSeekTimer=setTimeout(send,130);
+  }
+
+  function twitchLiveClockResetVideo(nextId='') {
+    const stateTw=twitchLiveClock;
+    if(stateTw.boundVideo)
+      stateTw.boundVideo.removeEventListener('seeked',twitchLiveClockOnSeeked);
+    stateTw.boundVideo=null;
+    stateTw.videoId=nextId;stateTw.startMs=null;stateTw.metaSource='';
+    stateTw.broadcastType='';stateTw.metadataBusy=false;stateTw.lastMetadataAt=0;
+    stateTw.pendingSync=null;stateTw.suppressedSeek=null;
+    clearTimeout(stateTw.autoSeekTimer);stateTw.autoSeekTimer=0;
+    if(stateTw.markedVideoId&&stateTw.markedVideoId!==nextId){
+      stateTw.markedVideoId='';
+      stateTw.status='VODが切り替わったため同期対象を解除しました';
+      twitchLiveClockAnnounce();
+    }
+  }
+
+  function ensureTwitchLiveClockUi() {
+    let root=document.getElementById('npf-twitch-liveclock');
+    if(root)return root;
+    root=document.createElement('section');
+    root.id='npf-twitch-liveclock';
+    root.style.cssText=[
+      'position:fixed','right:14px','bottom:14px','z-index:2147483500',
+      'width:260px','padding:10px','border-radius:12px',
+      'background:rgba(18,18,22,.94)','color:#fff',
+      'box-shadow:0 4px 18px rgba(0,0,0,.45)','font:12px/1.35 system-ui,sans-serif'
+    ].join(';');
+    const title=document.createElement('div');
+    title.textContent='🕒 NIJI 配信時刻同期 / Twitch';
+    title.style.cssText='font-weight:800;margin-bottom:7px;';
+    const clock=document.createElement('div');
+    clock.id='npf-twitch-liveclock-clock';
+    clock.style.cssText='font-size:18px;font-weight:800;font-variant-numeric:tabular-nums;margin-bottom:7px;';
+    const buttons=document.createElement('div');
+    buttons.style.cssText='display:flex;gap:5px;flex-wrap:wrap;';
+    const button=(id,label)=>{
+      const b=document.createElement('button');b.id=id;b.type='button';b.textContent=label;
+      b.style.cssText='border:0;border-radius:8px;padding:6px 8px;background:#9147ff;color:white;font:700 11px system-ui;cursor:pointer;';
+      return b;
+    };
+    const mark=button('npf-twitch-liveclock-mark','🔗 同期対象');
+    const sync=button('npf-twitch-liveclock-sync','🕒 同期');
+    const back=button('npf-twitch-liveclock-back','−1秒');
+    const ahead=button('npf-twitch-liveclock-ahead','+1秒');
+    const reset=button('npf-twitch-liveclock-reset','補正0');
+    buttons.append(mark,sync,back,ahead,reset);
+    const status=document.createElement('div');
+    status.id='npf-twitch-liveclock-status';
+    status.style.cssText='margin-top:7px;opacity:.82;white-space:normal;';
+    root.append(title,clock,buttons,status);
+    (document.body||document.documentElement).appendChild(root);
+
+    mark.addEventListener('click',()=>{
+      const id=currentTwitchVideoId(),video=twitchVideoElement();
+      if(!liveClockBridge.ready){
+        twitchLiveClock.status='タブ間通信の準備中です';
+      }else if(twitchLiveClockIsMarked()){
+        twitchLiveClock.markedVideoId='';
+        twitchLiveClock.status='同期対象を解除しました';
+      }else if(!id||!video||!Number.isFinite(video.duration)||video.duration<=0){
+        twitchLiveClock.status='再生できるTwitch VODを開いてください';
+      }else{
+        twitchLiveClock.markedVideoId=id;
+        twitchLiveClock.status='同期対象としてマークしました';
+        void twitchResolveStart(id);
+      }
+      twitchLiveClockAnnounce();
+      twitchLiveClockEmit('hello');
+      twitchLiveClockRefreshUi();
+    });
+    sync.addEventListener('click',()=>twitchLiveClockSyncFromThisTab());
+    back.addEventListener('click',()=>twitchAdjustCorrection(-1));
+    ahead.addEventListener('click',()=>twitchAdjustCorrection(1));
+    reset.addEventListener('click',()=>twitchAdjustCorrection(0,true));
+    return root;
+  }
+
+  function twitchLiveClockRefreshUi() {
+    const root=ensureTwitchLiveClockUi();
+    const id=currentTwitchVideoId(),video=twitchVideoElement();
+    const isVod=!!id;
+    root.style.display=isVod?'block':'none';
+    if(!isVod)return;
+    const clock=document.getElementById('npf-twitch-liveclock-clock');
+    const mark=document.getElementById('npf-twitch-liveclock-mark');
+    const sync=document.getElementById('npf-twitch-liveclock-sync');
+    const status=document.getElementById('npf-twitch-liveclock-status');
+    const readyVideo=!!(video&&Number.isFinite(video.duration)&&video.duration>0);
+    const readyClock=Number.isFinite(twitchLiveClock.startMs);
+    const marked=twitchLiveClockIsMarked();
+    if(clock){
+      if(readyClock&&video&&Number.isFinite(video.currentTime)){
+        const ms=twitchLiveClock.startMs+Math.max(0,video.currentTime)*1000;
+        clock.textContent=new Intl.DateTimeFormat('ja-JP',{
+          timeZone:'Asia/Tokyo',hour:'2-digit',minute:'2-digit',second:'2-digit',
+          hour12:false,hourCycle:'h23'
+        }).format(new Date(ms));
+      }else clock.textContent='--:--:--';
+    }
+    if(mark){
+      mark.disabled=!liveClockBridge.ready||!readyVideo;
+      mark.textContent=marked?'✅ 同期対象を解除':'🔗 同期対象';
+      mark.style.opacity=mark.disabled?'.5':'1';
+    }
+    if(sync){
+      sync.disabled=!liveClockBridge.ready||!marked||!readyVideo||!readyClock;
+      sync.style.opacity=sync.disabled?'.5':'1';
+    }
+    if(status){
+      const corr=twitchCorrection(id),peers=twitchLiveClockPeerCount();
+      status.textContent=(marked?'このタブは同期対象':'このタブは未選択')+
+        ' ／ 他 '+peers+'タブ'+
+        (readyClock?' ／ 開始 '+new Intl.DateTimeFormat('ja-JP',{
+          timeZone:'Asia/Tokyo',hour:'2-digit',minute:'2-digit',second:'2-digit',
+          hour12:false,hourCycle:'h23'
+        }).format(new Date(twitchLiveClock.startMs)):' ／ 開始時刻待ち')+
+        ' ／ 補正 '+(corr>=0?'+':'')+corr+'秒'+
+        (twitchLiveClock.status?' ／ '+twitchLiveClock.status:'');
+    }
+  }
+
+  function syncTwitchLiveClockFeature() {
+    const id=currentTwitchVideoId(),stateTw=twitchLiveClock;
+    if(id!==stateTw.videoId)twitchLiveClockResetVideo(id);
+    ensureTwitchLiveClockUi();
+    if(!id){twitchLiveClockRefreshUi();return;}
+    const video=twitchVideoElement();
+    if(video!==stateTw.boundVideo){
+      stateTw.boundVideo?.removeEventListener('seeked',twitchLiveClockOnSeeked);
+      stateTw.boundVideo=video;
+      video?.addEventListener('seeked',twitchLiveClockOnSeeked,{passive:true});
+    }
+    if(!Number.isFinite(stateTw.startMs)&&!stateTw.metadataBusy&&
+       Date.now()-stateTw.lastMetadataAt>=15000)
+      void twitchResolveStart(id);
+    twitchLiveClockRefreshUi();
+  }
+
+  function startTwitchLiveClock() {
+    if(!isTwitchHost())return;
+    ensureTwitchLiveClockUi();
+    void liveClockBridgeStart(twitchLiveClockHandleMessage).then(ok=>{
+      twitchLiveClock.status=ok?'YouTube / Twitch間の同期通信を開始しました':'タブ間通信を開始できません';
+      twitchLiveClockEmit('hello');
+      twitchLiveClockAnnounce();
+      syncTwitchLiveClockFeature();
+    });
+    syncTwitchLiveClockFeature();
+    twitchLiveClock.tick=setInterval(()=>{
+      syncTwitchLiveClockFeature();
+      if(twitchLiveClockIsMarked())twitchLiveClockAnnounce();
+    },1000);
+    document.addEventListener('visibilitychange',()=>{
+      if(!document.hidden){syncTwitchLiveClockFeature();twitchLiveClockAnnounce();}
+    });
+    window.addEventListener('pagehide',()=>{
+      twitchLiveClock.markedVideoId='';
+      twitchLiveClockAnnounce();
+      clearInterval(twitchLiveClock.tick);
+      twitchLiveClock.tick=null;
+    });
+  }
+
+
   // ---------- boot ----------
+  if (isTwitchHost()) {
+    startTwitchLiveClock();
+    console.info(`[Niji Research Helper] v${VERSION} Twitch LiveClock ready on ${location.hostname}`);
+    return;
+  }
+
   // スマホYouTube: GM.getValue (7回) / IndexedDB の応答を待つより先にボタンを起動。
   // 実機でここが待ち状態になると従来は「読み込み中」もボタンも出なくなりえた。
   // 起動したパネルは、保存済み設定の読込後に再描画する。
