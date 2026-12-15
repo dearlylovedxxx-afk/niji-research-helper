@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Niji Research Helper
 // @namespace    niji-pov-helper
-// @version      1.0.138
+// @version      1.0.139
 // @updateURL    https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.meta.js
 // @downloadURL  https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.user.js
 // @description  comment2434 と YouTube をつなぐ調査支援ツール。IndexedDB蓄積、Holodexの429待機制御、Wiki照合状況の見える化でアーカイブ調査を安定化します。
@@ -57,7 +57,7 @@
       })()
     : null;
 
-  const VERSION = '1.0.138';
+  const VERSION = '1.0.139';
   const API = 'https://holodex.net/api/v2';
   const KEY_API = 'npf_holodex_api_key';
   const KEY_YT_API = 'npf_youtube_api_key_local_v1'; // GM local cache; Niji Cloud shares only the separately encrypted v2 credentials
@@ -14571,6 +14571,8 @@ e.el.classList.toggle('npf-r-hidden', !show);
     }
   }
 
+  const TWITCH_LC_COLLAPSED_KEY='npf_twitch_liveclock_collapsed_v1';
+
   function ensureTwitchLiveClockUi() {
     let root=document.getElementById('npf-twitch-liveclock');
     if(root)return root;
@@ -14580,11 +14582,31 @@ e.el.classList.toggle('npf-r-hidden', !show);
       'position:fixed','right:14px','bottom:14px','z-index:2147483500',
       'width:260px','padding:10px','border-radius:12px',
       'background:rgba(18,18,22,.94)','color:#fff',
-      'box-shadow:0 4px 18px rgba(0,0,0,.45)','font:12px/1.35 system-ui,sans-serif'
+      'box-shadow:0 4px 18px rgba(0,0,0,.45)','font:12px/1.35 system-ui,sans-serif',
+      'transition:width .14s ease,padding .14s ease'
     ].join(';');
+
+    const head=document.createElement('div');
+    head.id='npf-twitch-liveclock-head';
+    head.style.cssText='display:flex;align-items:center;gap:8px;min-width:0;';
     const title=document.createElement('div');
-    title.textContent='🕒 NIJI 配信時刻同期 / Twitch';
-    title.style.cssText='font-weight:800;margin-bottom:7px;';
+    title.id='npf-twitch-liveclock-title';
+    title.style.cssText='font-weight:800;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+    const collapse=document.createElement('button');
+    collapse.id='npf-twitch-liveclock-collapse';
+    collapse.type='button';
+    collapse.setAttribute('aria-label','Twitch同期パネルを折りたたむ');
+    collapse.title='折りたたむ / 展開';
+    collapse.style.cssText=[
+      'border:0','background:transparent','color:#fff','padding:2px 4px',
+      'font:800 15px/1 system-ui','cursor:pointer','opacity:.9','flex:none'
+    ].join(';');
+    head.append(title,collapse);
+
+    const body=document.createElement('div');
+    body.id='npf-twitch-liveclock-body';
+    body.style.cssText='margin-top:7px;';
+
     const clock=document.createElement('div');
     clock.id='npf-twitch-liveclock-clock';
     clock.style.cssText='font-size:18px;font-weight:800;font-variant-numeric:tabular-nums;margin-bottom:7px;';
@@ -14604,8 +14626,24 @@ e.el.classList.toggle('npf-r-hidden', !show);
     const status=document.createElement('div');
     status.id='npf-twitch-liveclock-status';
     status.style.cssText='margin-top:7px;opacity:.82;white-space:normal;';
-    root.append(title,clock,buttons,status);
+    body.append(clock,buttons,status);
+    root.append(head,body);
     (document.body||document.documentElement).appendChild(root);
+
+    const applyCollapsed=collapsed=>{
+      root.dataset.collapsed=collapsed?'1':'0';
+      body.hidden=!!collapsed;
+      root.style.width=collapsed?'150px':'260px';
+      root.style.padding=collapsed?'8px 9px':'10px';
+      title.textContent=collapsed?'🕒 Twitch同期':'🕒 NIJI 配信時刻同期 / Twitch';
+      collapse.textContent=collapsed?'▸':'−';
+      collapse.setAttribute('aria-label',collapsed?'Twitch同期パネルを展開':'Twitch同期パネルを折りたたむ');
+      try{localStorage.setItem(TWITCH_LC_COLLAPSED_KEY,collapsed?'1':'0');}catch{}
+    };
+    let collapsed=false;
+    try{collapsed=localStorage.getItem(TWITCH_LC_COLLAPSED_KEY)==='1';}catch{}
+    applyCollapsed(collapsed);
+    collapse.addEventListener('click',()=>applyCollapsed(root.dataset.collapsed!=='1'));
 
     mark.addEventListener('click',()=>{
       const id=currentTwitchVideoId(),video=twitchVideoElement();
