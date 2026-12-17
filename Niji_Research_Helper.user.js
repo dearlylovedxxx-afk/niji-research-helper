@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Niji Research Helper
 // @namespace    niji-pov-helper
-// @version      1.0.141
+// @version      1.0.142
 // @updateURL    https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.meta.js
 // @downloadURL  https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.user.js
 // @description  comment2434 と YouTube をつなぐ調査支援ツール。IndexedDB蓄積、Holodexの429待機制御、Wiki照合状況の見える化でアーカイブ調査を安定化します。
@@ -57,7 +57,7 @@
       })()
     : null;
 
-  const VERSION = '1.0.141';
+  const VERSION = '1.0.142';
   const API = 'https://holodex.net/api/v2';
   const KEY_API = 'npf_holodex_api_key';
   const KEY_YT_API = 'npf_youtube_api_key_local_v1'; // GM local cache; Niji Cloud shares only the separately encrypted v2 credentials
@@ -5573,7 +5573,7 @@
     if (!area) return;
 
     const related = sortPovForDisplay(matches.filter(m => m.related && povGroupPass(m.v, povOrgFilter)));
-    const others = sortPovForDisplay(matches.filter(m => !m.related && m.sameGame && povGroupPass(m.v,povOrgFilter))).slice(0,40);
+    const others = [];
     const hasSync = syncOffset != null && Number.isFinite(Number(syncOffset));
     let showOthers = true;
 
@@ -8286,8 +8286,7 @@
       currentYoutubeVideoId() || '',
       entries.map(e => e.signature + ':replies:' + youtubePriorityEntryReplies(e).map(r =>
         r.id + ':' + r.items.map(item => item.seconds).join(',')).join(';')).join('\u0001'),
-      youtubePriorityBackground.replyRevision,
-      youtubePriorityBackground.running ? 'running' : youtubePriorityBackground.done ? 'done' : 'idle'
+      youtubePriorityBackground.replyRevision
     ].join('\u0002');
   }
 
@@ -8475,7 +8474,18 @@
     const stamp = youtubePriorityOverlayStamp(entries);
     if (force || youtubePriorityOverlayUi.videoId !== videoId || youtubePriorityOverlayUi.stamp !== stamp) {
       const previousBody = root.querySelector('.npf-yt-priority-overlay-body');
-      if (previousBody) youtubePriorityOverlayUi.scrollTop = previousBody.scrollTop;
+      let restoreAnchorSignature = '';
+      let restoreAnchorOffset = 0;
+      if (previousBody) {
+        youtubePriorityOverlayUi.scrollTop = previousBody.scrollTop;
+        const bodyRect = previousBody.getBoundingClientRect();
+        const previousEntries = [...previousBody.querySelectorAll('.npf-yt-priority-overlay-entry')];
+        const anchor = previousEntries.find(el => el.getBoundingClientRect().bottom > bodyRect.top + 1);
+        if (anchor) {
+          restoreAnchorSignature = String(anchor.dataset.npfPrioritySignature || '');
+          restoreAnchorOffset = anchor.getBoundingClientRect().top - bodyRect.top;
+        }
+      }
       youtubePriorityOverlayUi.videoId = videoId;
       youtubePriorityOverlayUi.stamp = stamp;
       youtubePriorityOverlayUi.lastActive = -1;
@@ -8658,7 +8668,7 @@
         const body = document.createElement('div');
         body.className = 'npf-yt-priority-overlay-body';
         body.style.cssText = [
-          'overflow:auto','overscroll-behavior:contain','-webkit-overflow-scrolling:touch',
+          'overflow:auto','overscroll-behavior:contain','overflow-anchor:none','-webkit-overflow-scrolling:touch',
           'padding:7px 12px 20px 8px','display:grid','gap:8px',
           'width:100%','min-width:0','min-height:0','flex:1 1 auto','box-sizing:border-box',
           'max-height:calc(100% - 32px)','font-size:12px','line-height:1.45',
@@ -8668,6 +8678,7 @@
         for (const entry of entries) {
           const block = document.createElement('div');
           block.className = 'npf-yt-priority-overlay-entry';
+          block.dataset.npfPrioritySignature = String(entry.signature || '');
           block.style.cssText = [
             'padding:6px 7px','border-radius:7px','min-width:0','width:100%','box-sizing:border-box',
             'background:rgba(0,0,0,.22)','border:1px solid rgba(255,255,255,.08)'
@@ -8703,8 +8714,17 @@
         const restoreScrollTop = Math.max(0, Number(youtubePriorityOverlayUi.scrollTop) || 0);
         requestAnimationFrame(() => {
           if (!body.isConnected) return;
+          let target = restoreScrollTop;
+          if (restoreAnchorSignature) {
+            const bodyRect = body.getBoundingClientRect();
+            const anchor = [...body.querySelectorAll('.npf-yt-priority-overlay-entry')]
+              .find(el => el.dataset.npfPrioritySignature === restoreAnchorSignature);
+            if (anchor) target += (anchor.getBoundingClientRect().top - bodyRect.top) - restoreAnchorOffset;
+          }
           const maxScroll = Math.max(0, body.scrollHeight - body.clientHeight);
-          body.scrollTop = Math.min(restoreScrollTop, maxScroll);
+          target = Math.max(0, Math.min(target, maxScroll));
+          body.scrollTop = target;
+          youtubePriorityOverlayUi.scrollTop = target;
         });
       }
     }
@@ -9600,29 +9620,19 @@
       youtubePovUnknownUi.limit=40;
     }
     const related = matches.filter(m => m.related && povGroupPass(m.v, povOrgFilter));
-    const rescuedNijisanji = matches.filter(m => !m.related && m.nijisanjiPriority && povGroupPass(m.v, povOrgFilter));
-    const others = sortPovForDisplay(matches.filter(m => !m.related && !m.nijisanjiPriority && m.sameGame && povGroupPass(m.v,povOrgFilter))).slice(0,40);
-    const unclassified=youtubePovUnknownCandidates(matches,povOrgFilter);
-    const list = sortPovForDisplay([...related, ...rescuedNijisanji]);
+    const list = sortPovForDisplay(related);
 
     const summary = document.createElement('div');
     summary.className = 'npf-yt-result-summary';
     summary.textContent = list.length
-      ? '表示候補 '+list.length+'件（にじさんじ優先）'
-        +(rescuedNijisanji.length ? ' ／ にじさんじ同時刻・未確認 '+rescuedNijisanji.length+'件' : '')
-        +(others.length ? ' ／ 同ゲーム未確認 '+others.length+'件' : '')
-        +(unclassified.length ? ' ／ 時間一致・ゲーム未判定 '+unclassified.length+'件' : '')
-      : '関連候補なし'
-        +(others.length ? ' ／ 同ゲーム未確認 '+others.length+'件' : '')
-        +(unclassified.length ? ' ／ 時間一致・ゲーム未判定 '+unclassified.length+'件' : '');
+      ? '関連候補 '+list.length+'件 ／ お気に入り → にじさんじ → 外部の順'
+      : '関連候補なし';
     area.appendChild(summary);
 
-    if (!list.length && !others.length && !unclassified.length) {
+    if (!list.length) {
       const empty = document.createElement('div');
       empty.className = 'npf-yt-result-empty';
-      empty.textContent = others.length
-        ? '関連する別視点は見つかりませんでした。無関係な同時刻配信は下の「その他」から必要な時だけ表示できます。'
-        : `${formatClock(syncOffset)} の瞬間に配信中だった別視点は見つかりませんでした。`;
+      empty.textContent = '同時刻だっただけの無関係な配信は表示していません。';
       area.appendChild(empty);
     }
 
@@ -9643,7 +9653,7 @@
       const meta = document.createElement('div');
       meta.className = 'npf-yt-result-meta';
       const reasons = m.reasons?.length ? `・${m.reasons.join(' / ')}` : '';
-      meta.textContent = '対応位置 '+formatClock(correctedCandidateOffset(source, m))+'（再生は5秒前から）'+(m.related ? reasons : m.nijisanjiPriority ? '・にじさんじ・同時刻／参加者未確認' : m.sameGame ? '・同時刻・同ゲーム／参加者未確認' : '・同時刻／ゲーム・参加者未判定');
+      meta.textContent = '対応位置 '+formatClock(correctedCandidateOffset(source, m))+'（再生は5秒前から）'+reasons;
       card.appendChild(meta);
 
       const buttons = document.createElement('div');
@@ -9652,7 +9662,7 @@
       const openBtn = document.createElement('button');
       openBtn.type = 'button';
       openBtn.className = 'npf-yt-btn primary';
-      openBtn.textContent = m.related ? '同じ瞬間を開く' : '同じ時刻で開く（未確認）';
+      openBtn.textContent = '同じ瞬間を開く';
       openBtn.addEventListener('click', () => {
         void openYoutubeAtPovTime(m.v.id, correctedCandidateOffset(source, m));
       });
@@ -9692,66 +9702,6 @@
 
     list.forEach(m => area.appendChild(drawOne(m)));
 
-    if (others.length) {
-      const label = document.createElement('div');
-      label.className = 'npf-yt-result-summary';
-      label.textContent = `🔎 同時刻・同ゲーム／参加者未確認 ${others.length}件（別企画の可能性あり）`;
-      area.appendChild(label);
-      for (const m of others) {
-        const card = drawOne(m);
-        card.style.borderStyle = 'dashed';
-        area.appendChild(card);
-      }
-    }
-    if(unclassified.length){
-      const details=document.createElement('details');
-      details.className='npf-yt-pov-time-only';
-      details.open=youtubePovUnknownUi.expanded || (!related.length && !others.length);
-      const heading=document.createElement('summary');
-      heading.textContent='🕒 同時刻の未判定アーカイブ '+unclassified.length+'件（対戦相手が含まれる可能性）';
-      heading.style.cssText='cursor:pointer;font-weight:750;margin:8px 0;padding:8px 0;';
-      details.appendChild(heading);
-      const explanation=document.createElement('p');
-      explanation.textContent='Holodexが同時刻と判定した候補です。タイトルやゲーム情報が違うだけで隠さず表示します。実際に対戦した相手かどうかは未確認です。';
-      explanation.style.cssText='font-size:12px;line-height:1.5;opacity:.8;';
-      details.appendChild(explanation);
-      const filter=document.createElement('input');
-      filter.type='search';filter.className='npf-input';
-      filter.placeholder='配信者名・タイトルで絞り込む';
-      filter.setAttribute('aria-label','同時刻の未判定候補を検索');
-      filter.value=youtubePovUnknownUi.query;
-      details.appendChild(filter);
-      const cards=document.createElement('div');details.appendChild(cards);
-      const more=document.createElement('button');more.type='button';
-      more.className='npf-yt-btn';more.textContent='さらに40件表示';
-      details.appendChild(more);
-      const drawUnknown=()=>{
-        cards.replaceChildren();
-        const q=youtubePovUnknownUi.query.trim().normalize('NFKC').toLocaleLowerCase();
-        const candidates=q
-          ? unclassified.filter(m=>(channelName(m.v)+' '+(m.v.title||'')).normalize('NFKC').toLocaleLowerCase().includes(q))
-          : unclassified;
-        for(const m of candidates.slice(0,youtubePovUnknownUi.limit)){
-          const card=drawOne(m);card.style.borderStyle='dashed';
-          cards.appendChild(card);
-        }
-        more.hidden=candidates.length<=youtubePovUnknownUi.limit;
-        if(!candidates.length){
-          const empty=document.createElement('p');
-          empty.textContent='この検索語に一致する候補はありません';
-          cards.appendChild(empty);
-        }
-      };
-      filter.addEventListener('input',()=>{
-        youtubePovUnknownUi.query=filter.value;
-        youtubePovUnknownUi.limit=40;
-        drawUnknown();
-      });
-      more.addEventListener('click',()=>{youtubePovUnknownUi.limit+=40;drawUnknown()});
-      details.addEventListener('toggle',()=>{youtubePovUnknownUi.expanded=details.open});
-      drawUnknown();
-      area.appendChild(details);
-    }
     renderYoutubePovDiagnostics();
     if (isMobileYoutubeUi()) styleMobileYoutubePanel($('#npf-yt-panel'));
   }
