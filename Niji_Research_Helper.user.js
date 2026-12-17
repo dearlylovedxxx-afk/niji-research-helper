@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Niji Research Helper
 // @namespace    niji-pov-helper
-// @version      1.0.140
+// @version      1.0.141
 // @updateURL    https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.meta.js
 // @downloadURL  https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.user.js
 // @description  comment2434 と YouTube をつなぐ調査支援ツール。IndexedDB蓄積、Holodexの429待機制御、Wiki照合状況の見える化でアーカイブ調査を安定化します。
@@ -57,7 +57,7 @@
       })()
     : null;
 
-  const VERSION = '1.0.140';
+  const VERSION = '1.0.141';
   const API = 'https://holodex.net/api/v2';
   const KEY_API = 'npf_holodex_api_key';
   const KEY_YT_API = 'npf_youtube_api_key_local_v1'; // GM local cache; Niji Cloud shares only the separately encrypted v2 credentials
@@ -4912,15 +4912,29 @@
       })
       .filter(Boolean)
       .sort((a, b) => {
-        // The POV tool is Nijisanji-first. On large server events titles and
-        // mentions often disagree, so a simultaneous Nijisanji archive stays
-        // above outside channels even when relation metadata is incomplete.
+        if (state.settings.favoriteFirst && a.priorityFavorite !== b.priorityFavorite)
+          return a.priorityFavorite ? -1 : 1;
         if (a.nijisanjiPriority !== b.nijisanjiPriority) return a.nijisanjiPriority ? -1 : 1;
         if (a.related !== b.related) return a.related ? -1 : 1;
-        if (state.settings.favoriteFirst && a.priorityFavorite !== b.priorityFavorite) return a.priorityFavorite ? -1 : 1;
         if (state.settings.eventFirst && a.event !== b.event) return a.event ? -1 : 1;
+        if (a.priorityFavorite !== b.priorityFavorite) return a.priorityFavorite ? -1 : 1;
         return b.score - a.score;
       });
+  }
+
+  function sortPovForDisplay(rows = []) {
+    return [...rows].sort((a,b) => {
+      if (state.settings.favoriteFirst && a.priorityFavorite !== b.priorityFavorite)
+        return a.priorityFavorite ? -1 : 1;
+      if (a.nijisanjiPriority !== b.nijisanjiPriority)
+        return a.nijisanjiPriority ? -1 : 1;
+      if (a.related !== b.related) return a.related ? -1 : 1;
+      if (state.settings.eventFirst && a.event !== b.event) return a.event ? -1 : 1;
+      if (a.priorityFavorite !== b.priorityFavorite) return a.priorityFavorite ? -1 : 1;
+      return Number(b.score||0)-Number(a.score||0)
+        || Number(b.overlapRatio||0)-Number(a.overlapRatio||0)
+        || Math.abs(Number(a.candidateStartOffset||0))-Math.abs(Number(b.candidateStartOffset||0));
+    });
   }
 
   async function toggleFavorite(video, button = null) {
@@ -5558,8 +5572,8 @@
     const area = $('#npf-result-area', state.sheet);
     if (!area) return;
 
-    const related = matches.filter(m => m.related && povGroupPass(m.v, povOrgFilter));
-    const others = matches.filter(m => !m.related && m.sameGame && povGroupPass(m.v,povOrgFilter)).slice(0,40);
+    const related = sortPovForDisplay(matches.filter(m => m.related && povGroupPass(m.v, povOrgFilter)));
+    const others = sortPovForDisplay(matches.filter(m => !m.related && m.sameGame && povGroupPass(m.v,povOrgFilter))).slice(0,40);
     const hasSync = syncOffset != null && Number.isFinite(Number(syncOffset));
     let showOthers = true;
 
@@ -9587,9 +9601,9 @@
     }
     const related = matches.filter(m => m.related && povGroupPass(m.v, povOrgFilter));
     const rescuedNijisanji = matches.filter(m => !m.related && m.nijisanjiPriority && povGroupPass(m.v, povOrgFilter));
-    const others = matches.filter(m => !m.related && !m.nijisanjiPriority && m.sameGame && povGroupPass(m.v,povOrgFilter)).slice(0,40);
+    const others = sortPovForDisplay(matches.filter(m => !m.related && !m.nijisanjiPriority && m.sameGame && povGroupPass(m.v,povOrgFilter))).slice(0,40);
     const unclassified=youtubePovUnknownCandidates(matches,povOrgFilter);
-    const list = [...related, ...rescuedNijisanji];
+    const list = sortPovForDisplay([...related, ...rescuedNijisanji]);
 
     const summary = document.createElement('div');
     summary.className = 'npf-yt-result-summary';
@@ -9647,12 +9661,13 @@
       const favBtn = document.createElement('button');
       favBtn.type = 'button';
       favBtn.className = 'npf-yt-btn';
-      favBtn.textContent = m.favorite ? '★' : '☆';
+      favBtn.textContent = m.priorityFavorite ? '★' : '☆';
       favBtn.title = m.favorite ? 'お気に入りから外す' : 'お気に入りに追加';
       favBtn.addEventListener('click', async () => {
         await toggleFavorite(m.v);
         m.favorite = isFavorite(m.v);
-        favBtn.textContent = m.favorite ? '★' : '☆';
+        m.priorityFavorite = isPovPriorityFavorite(m.v);
+        favBtn.textContent = m.priorityFavorite ? '★' : '☆';
         card.classList.toggle('fav', m.favorite);
       });
       buttons.appendChild(favBtn);
