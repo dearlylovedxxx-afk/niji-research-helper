@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Niji Research Helper
 // @namespace    niji-pov-helper
-// @version      1.0.139
+// @version      1.0.140
 // @updateURL    https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.meta.js
 // @downloadURL  https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.user.js
 // @description  comment2434 と YouTube をつなぐ調査支援ツール。IndexedDB蓄積、Holodexの429待機制御、Wiki照合状況の見える化でアーカイブ調査を安定化します。
@@ -57,7 +57,7 @@
       })()
     : null;
 
-  const VERSION = '1.0.139';
+  const VERSION = '1.0.140';
   const API = 'https://holodex.net/api/v2';
   const KEY_API = 'npf_holodex_api_key';
   const KEY_YT_API = 'npf_youtube_api_key_local_v1'; // GM local cache; Niji Cloud shares only the separately encrypted v2 credentials
@@ -4408,7 +4408,11 @@
           if (query.topic) q.set('topic',query.topic);
           const arr = await apiGet(`/videos?${q.toString()}`);
           if (!Array.isArray(arr)) break;
-          for (const v of arr) if (v?.id) found.set(v.id,v);
+          for (const v of arr) {
+            if (!v?.id) continue;
+            if (query.org === 'Nijisanji') v._npfNijisanjiSearchHit = true;
+            mergePovCandidate(found, v);
+          }
           if (arr.length<50) break;
         }
       } catch (e) {
@@ -4517,7 +4521,8 @@
       // periods. Fetch a small bounded set of pages quickly; the broader
       // background pass still fills the remainder.
       const found=[];
-      for(let offset=0, page=0;page<3;page++,offset+=50){
+      const maxPages=query.org==='Nijisanji'?6:4;
+      for(let offset=0, page=0;page<maxPages;page++,offset+=50){
         const q = new URLSearchParams({
           type:'stream',
           status:'past',
@@ -4533,8 +4538,11 @@
         if (query.topic) q.set('topic', query.topic);
         const arr = await apiGet('/videos?' + q.toString());
         if(!Array.isArray(arr))break;
+        if(query.org==='Nijisanji') {
+          for(const v of arr) if(v?.id) v._npfNijisanjiSearchHit=true;
+        }
         found.push(...arr);
-        // Deliver page one without waiting for later pages. A busy day can
+        // Deliver each page without waiting for later pages. A busy day can
         // require more pages, but the first visible results must remain fast.
         if(typeof onBatch==='function' && arr.length)onBatch(arr);
         if(arr.length<50)break;
@@ -4546,7 +4554,7 @@
     const found = new Map();
     for (const row of settled) {
       if (row.status !== 'fulfilled') continue;
-      for (const v of row.value) if (v?.id) found.set(v.id, v);
+      for (const v of row.value) if (v?.id) mergePovCandidate(found, v);
     }
     return [...found.values()];
   }
@@ -4858,6 +4866,7 @@
         const event = sameEvent(source.title || '', v.title || '');
         const favorite = isFavorite(v);
         const priorityFavorite = isPovPriorityFavorite(v);
+        const nijisanjiPriority = povNijisanjiPriority(v);
         const relation = relationInfo(source, v, sim, event);
 
         let score = overlapRatio * 0.42 + sim * 0.35 + (event ? 0.50 : 0);
@@ -4886,7 +4895,7 @@
         );
         const timingReason = sameSessionTiming ? '同ゲーム＋開始時刻ほぼ一致' : '';
         return {
-          v, cs, ce, overlapStart, overlapEnd, overlap, overlapRatio, sim, event, favorite, priorityFavorite, score,
+          v, cs, ce, overlapStart, overlapEnd, overlap, overlapRatio, sim, event, favorite, priorityFavorite, nijisanjiPriority, score,
           related: relation.related || explicitParticipant || sameSessionTiming,
           sameGame: relation.sameGame || explicitParticipant,
           reasons: explicitParticipant
@@ -4903,7 +4912,10 @@
       })
       .filter(Boolean)
       .sort((a, b) => {
-        // 関連候補を最優先。お気に入りだからという理由だけで無関係配信を上に出さない。
+        // The POV tool is Nijisanji-first. On large server events titles and
+        // mentions often disagree, so a simultaneous Nijisanji archive stays
+        // above outside channels even when relation metadata is incomplete.
+        if (a.nijisanjiPriority !== b.nijisanjiPriority) return a.nijisanjiPriority ? -1 : 1;
         if (a.related !== b.related) return a.related ? -1 : 1;
         if (state.settings.favoriteFirst && a.priorityFavorite !== b.priorityFavorite) return a.priorityFavorite ? -1 : 1;
         if (state.settings.eventFirst && a.event !== b.event) return a.event ? -1 : 1;
@@ -5484,6 +5496,21 @@
     return 'outside';
   }
 
+  function povNijisanjiPriority(video) {
+    if (!video) return false;
+    if (video._npfNijisanjiSearchHit === true) return true;
+    const org = [video?.channel?.org, video?.channel?.organization, video?.org, video?.organization]
+      .filter(Boolean).join(' ');
+    if (/nijisanji|にじさんじ/i.test(org)) return true;
+    return researchRoster.ready && povChannelGroup(video) === 'nijisanji';
+  }
+
+  function mergePovCandidate(map, video) {
+    if (!map || !video?.id) return;
+    const previous = map.get(video.id);
+    if (previous?._npfNijisanjiSearchHit) video._npfNijisanjiSearchHit = true;
+    map.set(video.id, video);
+  }
   function povGroupPass(video, filter) {
     return filter === 'all' || povChannelGroup(video) === filter;
   }
@@ -8350,34 +8377,19 @@
     return !!(videoId && state.youtubeTimestampPins?.[videoId]?.items?.length);
   }
 
-  function syncYoutubePriorityOverlayPanelVisibility(open) {
-    const wasSuspended=youtubePriorityOverlayUi.panelSuspended;
-    youtubePriorityOverlayUi.panelSuspended=!!open;
+  function syncYoutubePriorityOverlayPanelVisibility(_open) {
+    // The priority-comment overlay belongs to playback, not the NIJI panel.
+    // Keep it visible while the panel is open and clear any stale hidden state
+    // left by older versions.
+    youtubePriorityOverlayUi.panelSuspended=false;
     const root=$('#npf-yt-priority-overlay');
-    if(open) {
-      if(!root)return;
-      // popover="manual" is in the browser top layer, above ANY CSS z-index.
-      // Removing it from that layer, not merely raising the settings z-index,
-      // is required on iPhone/iPad Safari.
-      try {
-        if(root.matches?.(':popover-open')) root.hidePopover?.();
-      }catch(error) {
-        console.debug('[NRH][priority panel suspend]',String(error?.message||error));
-      }
-      root.style.setProperty('display','none','important');
-      root.style.setProperty('pointer-events','none','important');
-      return;
-    }
-    if(!wasSuspended)return;
-    // Restore the existing overlay, scroll state, pin logic and popover only
-    // after closing the NIJI panel. No data or saved positions are changed.
     if(root) {
       root.style.removeProperty('display');
       root.style.removeProperty('pointer-events');
+      styleYoutubePriorityOverlay(root);
     }
     ensureYoutubePriorityOverlay();
   }
-
   function ensureYoutubePriorityOverlay(force = false) {
     const videoId = currentYoutubeVideoId();
     const existing = $('#npf-yt-priority-overlay');
@@ -9490,7 +9502,7 @@
       const mergeAndRender = (incoming = []) => {
         if (searchToken !== searchOtherPovsFromYoutube._runToken || !incoming.length) return;
         const mergedMap = new Map(currentCandidates.map(v => [v.id, v]));
-        for (const v of incoming) if (v?.id) mergedMap.set(v.id, v);
+        for (const v of incoming) if (v?.id) mergePovCandidate(mergedMap, v);
         currentCandidates = [...mergedMap.values()];
         matches = buildMatches(source, currentCandidates, sec);
         renderYoutubeMatches(source, matches, sec);
@@ -9519,7 +9531,7 @@
       void fetchCandidates(source).then(async broad => {
         if (searchToken !== searchOtherPovsFromYoutube._runToken) return;
         const mergedMap = new Map(currentCandidates.map(v => [v.id, v]));
-        for (const v of broad) if (v?.id) mergedMap.set(v.id, v);
+        for (const v of broad) if (v?.id) mergePovCandidate(mergedMap, v);
         currentCandidates = [...mergedMap.values()];
         matches = buildMatches(source, currentCandidates, sec);
         renderYoutubeMatches(source, matches, sec);
@@ -9527,7 +9539,7 @@
         // Explicit participant recovery is also background-only.
         const extra = await fetchPovExplicitGapCandidates(source, currentCandidates).catch(() => []);
         if (searchToken !== searchOtherPovsFromYoutube._runToken || !extra.length) return;
-        for (const v of extra) if (v?.id) mergedMap.set(v.id, v);
+        for (const v of extra) if (v?.id) mergePovCandidate(mergedMap, v);
         currentCandidates = [...mergedMap.values()];
         matches = buildMatches(source, currentCandidates, sec);
         renderYoutubeMatches(source, matches, sec);
@@ -9551,7 +9563,7 @@
   const youtubePovUnknownUi={sourceId:'',expanded:false,query:'',limit:40};
 
   function youtubePovUnknownCandidates(matches, groupFilter='all') {
-    return matches.filter(m => !m.related && !m.sameGame && povGroupPass(m.v,groupFilter))
+    return matches.filter(m => !m.related && !m.sameGame && !m.nijisanjiPriority && povGroupPass(m.v,groupFilter))
       .sort((a,b) =>
         Number(b.priorityFavorite)-Number(a.priorityFavorite) ||
         b.overlapRatio-a.overlapRatio ||
@@ -9574,15 +9586,21 @@
       youtubePovUnknownUi.limit=40;
     }
     const related = matches.filter(m => m.related && povGroupPass(m.v, povOrgFilter));
-    const others = matches.filter(m => !m.related && m.sameGame && povGroupPass(m.v,povOrgFilter)).slice(0,40);
+    const rescuedNijisanji = matches.filter(m => !m.related && m.nijisanjiPriority && povGroupPass(m.v, povOrgFilter));
+    const others = matches.filter(m => !m.related && !m.nijisanjiPriority && m.sameGame && povGroupPass(m.v,povOrgFilter)).slice(0,40);
     const unclassified=youtubePovUnknownCandidates(matches,povOrgFilter);
-    const list = related;
+    const list = [...related, ...rescuedNijisanji];
 
     const summary = document.createElement('div');
     summary.className = 'npf-yt-result-summary';
-    summary.textContent = related.length
-      ? `関連候補 ${related.length}件${others.length ? ` ／ 同ゲーム未確認 ${others.length}件` : ''}${unclassified.length ? ` ／ 時間一致・ゲーム未判定 ${unclassified.length}件` : ''}`
-      : `関連候補なし${others.length ? ` ／ 同ゲーム未確認 ${others.length}件` : ''}${unclassified.length ? ` ／ 時間一致・ゲーム未判定 ${unclassified.length}件` : ''}`;
+    summary.textContent = list.length
+      ? '表示候補 '+list.length+'件（にじさんじ優先）'
+        +(rescuedNijisanji.length ? ' ／ にじさんじ同時刻・未確認 '+rescuedNijisanji.length+'件' : '')
+        +(others.length ? ' ／ 同ゲーム未確認 '+others.length+'件' : '')
+        +(unclassified.length ? ' ／ 時間一致・ゲーム未判定 '+unclassified.length+'件' : '')
+      : '関連候補なし'
+        +(others.length ? ' ／ 同ゲーム未確認 '+others.length+'件' : '')
+        +(unclassified.length ? ' ／ 時間一致・ゲーム未判定 '+unclassified.length+'件' : '');
     area.appendChild(summary);
 
     if (!list.length && !others.length && !unclassified.length) {
@@ -9611,7 +9629,7 @@
       const meta = document.createElement('div');
       meta.className = 'npf-yt-result-meta';
       const reasons = m.reasons?.length ? `・${m.reasons.join(' / ')}` : '';
-      meta.textContent = `対応位置 ${formatClock(correctedCandidateOffset(source, m))}（再生は5秒前から）${m.related ? reasons : m.sameGame ? '・同時刻・同ゲーム／参加者未確認' : '・同時刻／ゲーム・参加者未判定'}`;
+      meta.textContent = '対応位置 '+formatClock(correctedCandidateOffset(source, m))+'（再生は5秒前から）'+(m.related ? reasons : m.nijisanjiPriority ? '・にじさんじ・同時刻／参加者未確認' : m.sameGame ? '・同時刻・同ゲーム／参加者未確認' : '・同時刻／ゲーム・参加者未判定');
       card.appendChild(meta);
 
       const buttons = document.createElement('div');
