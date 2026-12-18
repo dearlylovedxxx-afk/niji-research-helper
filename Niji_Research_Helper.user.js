@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Niji Research Helper
 // @namespace    niji-pov-helper
-// @version      1.0.142
+// @version      1.0.143
 // @updateURL    https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.meta.js
 // @downloadURL  https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.user.js
 // @description  comment2434 と YouTube をつなぐ調査支援ツール。IndexedDB蓄積、Holodexの429待機制御、Wiki照合状況の見える化でアーカイブ調査を安定化します。
@@ -57,7 +57,7 @@
       })()
     : null;
 
-  const VERSION = '1.0.142';
+  const VERSION = '1.0.143';
   const API = 'https://holodex.net/api/v2';
   const KEY_API = 'npf_holodex_api_key';
   const KEY_YT_API = 'npf_youtube_api_key_local_v1'; // GM local cache; Niji Cloud shares only the separately encrypted v2 credentials
@@ -7023,8 +7023,43 @@
       youtubeLiveClockAdjustCorrection({enable:!correction.enabled});
     });
     correctionClear.addEventListener('click',()=>youtubeLiveClockAdjustCorrection({reset:true}));
-    host.appendChild(root);
     m.root=root;m.host=host;m.videoId=id;m.visible=false;
+    if(/iPhone/i.test(navigator.userAgent)){
+      // Keep iPhone touches outside the player's gesture handlers.
+      const toggle=btn('npf-liveclock-mini-toggle','同期','同期パネルを開閉');
+      const rows=[top,bottom,correctionRow];
+      root.prepend(toggle);
+      root.style.cssText += [
+        '', 'position:fixed!important','top:auto!important','right:auto!important',
+        'left:calc(10px + env(safe-area-inset-left,0px))!important',
+        'bottom:calc(62px + env(safe-area-inset-bottom,0px))!important',
+        'z-index:2147483645!important','background:rgba(16,22,34,.96)!important',
+        'max-height:calc(100dvh - 80px - env(safe-area-inset-bottom,0px))!important',
+        'overflow:auto!important','overscroll-behavior:contain'
+      ].join(';');
+      for(const control of root.querySelectorAll('button,input')){
+        control.style.cssText+=';height:44px!important;min-width:44px!important;touch-action:manipulation';
+      }
+      step.style.cssText+=';font-size:16px!important;width:48px!important';
+      step.inputMode='numeric';
+      toggle.style.cssText+=';width:100%!important;font-size:14px!important';
+      correctionToggle.style.cssText+=';min-width:76px!important;font-size:13px!important';
+      correctionClear.style.cssText+=';min-width:68px!important;font-size:13px!important';
+      top.style.marginTop='4px';
+      const expand=open=>{
+        toggle.setAttribute('aria-expanded',String(open));
+        toggle.textContent=open?'同期を閉じる':'同期';
+        root.style.setProperty('width',open?'min(280px, 92vw)':'72px','important');
+        for(const row of rows)row.style.setProperty('display',open?'flex':'none','important');
+      };
+      expand(false);
+      toggle.addEventListener('click',()=>expand(toggle.getAttribute('aria-expanded')!=='true'));
+      document.body.appendChild(root);
+      youtubeLiveClockMiniShow(true);
+      youtubeLiveClockMiniRefresh();
+      return;
+    }
+    host.appendChild(root);
 
     m.onMove=event=>{
       if(event.pointerType==='touch')return;
