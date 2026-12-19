@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Niji Research Helper
 // @namespace    niji-pov-helper
-// @version      1.0.144
+// @version      1.0.145
 // @updateURL    https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.meta.js
 // @downloadURL  https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.user.js
 // @description  comment2434 と YouTube をつなぐ調査支援ツール。IndexedDB蓄積、Holodexの429待機制御、Wiki照合状況の見える化でアーカイブ調査を安定化します。
@@ -57,7 +57,7 @@
       })()
     : null;
 
-  const VERSION = '1.0.144';
+  const VERSION = '1.0.145';
   const API = 'https://holodex.net/api/v2';
   const KEY_API = 'npf_holodex_api_key';
   const KEY_YT_API = 'npf_youtube_api_key_local_v1'; // GM local cache; Niji Cloud shares only the separately encrypted v2 credentials
@@ -3181,8 +3181,22 @@
     return new Set(arr.map(x => x?.id || x?.channel?.id).filter(Boolean));
   }
 
-  // Conservative: sharing a time, game, event, generic hashtag or title alone
-  // is not proof that two streams are different POVs of the same activity.
+  // A named server is a shared session even when different roles have
+  // completely different titles. buildMatches checks real-time overlap first.
+  function povServer(v) {
+    const key = String((v?.title || '') + ' ' + (v?.topic_id || ''))
+      .normalize('NFKC').toLowerCase().replace(/[\s_・:：#-]+/g,'');
+    if (/vcr(?:gta)?(?:story|ストーリー)|vcrgta|vcrグラセフ/.test(key)) return 'VCR GTA / STORY';
+    if (/にじ(?:さんじ)?gta|nijisanjigta|nijigta/.test(key)) return 'にじGTA';
+    if (/newtown|ニュータウン/.test(key)) return 'NEWTOWN';
+    if (/madtown|マッドタウン/.test(key)) return 'MADTOWN';
+    if (/ストグラ|ストリートグラフィティ/.test(key)) return 'ストグラ';
+    if (/vcrrust/.test(key)) return 'VCR RUST';
+    if (/vcr(?:minecraft|マイクラ|mc)/.test(key)) return 'VCR Minecraft';
+    if (/vcrark/.test(key)) return 'VCR ARK';
+    return '';
+  }
+
   function relationInfo(source, candidate, sim, event) {
     const srcChannel = channelId(source);
     const candChannel = channelId(candidate);
@@ -3208,12 +3222,15 @@
     const wellMatchedTag = !!(specificTags.length && sameTopic && sim >= 0.5 && distinctive.length);
     const sameGame = !!(sourceGame && candidateGame && gameCompatible &&
       normalizeResearchText(sourceGame) === normalizeResearchText(candidateGame));
-    const related = !!(gameCompatible && (directMention || wellMatchedEvent || wellMatchedTag));
-    const reasons = [];
+    const server = povServer(source), otherServer = povServer(candidate);
+    const sharedServer = server && server === otherServer;
+    const differentServer = !!(server && otherServer && !sharedServer);
+    const related = !differentServer && !!(sharedServer || (gameCompatible && (directMention || wellMatchedEvent || wellMatchedTag)));
+    const reasons = sharedServer ? ['同じサーバー ' + server] : [];
     if (related && directMention) reasons.push('相互の参加者情報');
     if (related && wellMatchedEvent) reasons.push('同イベント＋特徴的なタイトル');
     if (related && wellMatchedTag) reasons.push(`固有タグ ${specificTags[0]}`);
-    return { related, sameGame, reasons, directMention, tags:specificTags, sameTopic };
+    return { related, sameGame, reasons, directMention, tags:specificTags, sameTopic, differentServer };
   }
 
   function updateInlineButtonLabels(videoId) {
@@ -4388,6 +4405,35 @@
   // ---------- POV search ----------
   let povSearchRunToken = 0;
 
+  // Recover streams missing the source's Holodex topic, including external
+  // channels that went live hours earlier. Only merge named server hits.
+  async function fetchServerPovs(source, syncOffset, onBatch, active) {
+    const server = povServer(source);
+    if (!server) return;
+    const start = +startOf(source);
+    const target = syncOffset == null ? +endOf(source) : start + Number(syncOffset)*1000;
+    if (!start || !Number.isFinite(target) || target < start) return;
+    const q = new URLSearchParams({
+      type:'stream', status:'past', include:'live_info,mentions',
+      sort:'available_at', order:'desc', limit:'50',
+      from:new Date((syncOffset == null ? start : target)-12*3600000).toISOString(),
+      to:new Date(target+1000).toISOString()
+    });
+    const seen = new Set();
+    for (let page=0; page<20 && active(); page++) {
+      q.set('offset',String(page*50));
+      const rows = await apiGet('/videos?'+q);
+      if (!active()) return;
+      if (!Array.isArray(rows)) throw new Error('配信一覧を取得できません');
+      const fresh = rows.filter(v => v?.id && !seen.has(v.id) && seen.add(v.id));
+      const hits = fresh.filter(v => v.id !== source.id && povServer(v) === server);
+      if (hits.length) onBatch(hits);
+      if (rows.length < 50) return '';
+      if (!fresh.length) break;
+    }
+    return 'サーバー検索は取得上限までの結果です';
+  }
+
   async function fetchCandidates(source) {
     const ss = startOf(source), se = endOf(source);
     if (!ss || !se || Number.isNaN(+ss) || Number.isNaN(+se))
@@ -4396,7 +4442,7 @@
     const searches = [
       {org:'Nijisanji',from:new Date(+ss-h*3600000),to:new Date(+se+h*3600000),max:20},
       {topic:String(source.topic_id || '').trim(),from:new Date(+ss-3600000),to:new Date(+se+3600000),max:10},
-    ];
+    ].filter(q => q.org || q.topic || !povServer(source));
     const found = new Map();
     for (const query of searches) {
       try {
@@ -4868,6 +4914,7 @@
         const priorityFavorite = isPovPriorityFavorite(v);
         const nijisanjiPriority = povNijisanjiPriority(v);
         const relation = relationInfo(source, v, sim, event);
+        if (relation.differentServer) return null;
 
         let score = overlapRatio * 0.42 + sim * 0.35 + (event ? 0.50 : 0);
         if (relation.directMention) score += 0.45;
@@ -5466,7 +5513,15 @@
         showOtherPOVs(videoId);
       });
 
-      const candidates = await fetchCandidates(source);
+      const serverHits = [];
+      const [candidates] = await Promise.all([
+        fetchCandidates(source),
+        fetchServerPovs(source, syncOffset, batch => serverHits.push(...batch), () => runToken === povSearchRunToken)
+          .catch(e => console.warn('[NRH POV server]', e))
+      ]);
+      const byId = new Map(candidates.map(v => [v.id,v]));
+      for (const v of serverHits) if (!byId.has(v.id)) byId.set(v.id,v);
+      candidates.splice(0,candidates.length,...byId.values());
       if (runToken !== povSearchRunToken) return;
       let matches = buildMatches(source, candidates, syncOffset);
       renderMatches(source, matches, syncOffset);
@@ -5523,6 +5578,8 @@
     if (!map || !video?.id) return;
     const previous = map.get(video.id);
     if (previous?._npfNijisanjiSearchHit) video._npfNijisanjiSearchHit = true;
+    if (previous?._npfFavoriteTarget) video._npfFavoriteTarget = true;
+    if (previous?._npfExplicitParticipant) video._npfExplicitParticipant = true;
     map.set(video.id, video);
   }
   function povGroupPass(video, filter) {
@@ -9580,13 +9637,26 @@
       // source metadata is available; never wait for the focused Holodex search.
       // This matters when one fast Holodex request stalls until its ~20s timeout.
       const mergeAndRender = (incoming = []) => {
-        if (searchToken !== searchOtherPovsFromYoutube._runToken || !incoming.length) return;
+        if (!active() || !incoming.length) return;
         const mergedMap = new Map(currentCandidates.map(v => [v.id, v]));
         for (const v of incoming) if (v?.id) mergePovCandidate(mergedMap, v);
         currentCandidates = [...mergedMap.values()];
         matches = buildMatches(source, currentCandidates, sec);
         renderYoutubeMatches(source, matches, sec);
       };
+
+      const active = () => searchToken === searchOtherPovsFromYoutube._runToken && currentYoutubeVideoId() === id;
+      const server = povServer(source);
+      const serverStatus = message => {
+        if (!results || !active()) return;
+        results.dataset.serverStatus = message;
+        const note = results.querySelector('.npf-server-status');
+        if (note) note.textContent = message;
+      };
+      serverStatus(server ? server + ' の他視点を追加検索中…' : '');
+      if (server) void fetchServerPovs(source, sec, mergeAndRender, active)
+        .then(message => serverStatus(message || ''))
+        .catch(e => serverStatus('サーバー追加検索に失敗しました。' + e.message));
 
       void fetchFavoritePovCandidates(source, sec, batch => mergeAndRender(batch))
         .catch(e => console.debug('[NRH][YouTube POV favorites]', String(e?.message || e)));
@@ -9618,11 +9688,7 @@
 
         // Explicit participant recovery is also background-only.
         const extra = await fetchPovExplicitGapCandidates(source, currentCandidates).catch(() => []);
-        if (searchToken !== searchOtherPovsFromYoutube._runToken || !extra.length) return;
-        for (const v of extra) if (v?.id) mergePovCandidate(mergedMap, v);
-        currentCandidates = [...mergedMap.values()];
-        matches = buildMatches(source, currentCandidates, sec);
-        renderYoutubeMatches(source, matches, sec);
+        if (active()) mergeAndRender(extra);
       }).catch(e => console.debug('[NRH][YouTube POV broad background]', String(e?.message || e)));
     } catch (err) {
       console.error('[NPF][YouTube POV]', err);
@@ -9674,6 +9740,10 @@
       ? '関連候補 '+list.length+'件 ／ お気に入り → にじさんじ → 外部の順'
       : '関連候補なし';
     area.appendChild(summary);
+    const serverNote = document.createElement('div');
+    serverNote.className = 'npf-server-status';
+    serverNote.textContent = area.dataset.serverStatus || '';
+    area.appendChild(serverNote);
 
     if (!list.length) {
       const empty = document.createElement('div');
