@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Niji Research Helper
 // @namespace    niji-pov-helper
-// @version      1.0.143
+// @version      1.0.144
 // @updateURL    https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.meta.js
 // @downloadURL  https://raw.githubusercontent.com/dearlylovedxxx-afk/niji-research-helper/main/Niji_Research_Helper.user.js
 // @description  comment2434 と YouTube をつなぐ調査支援ツール。IndexedDB蓄積、Holodexの429待機制御、Wiki照合状況の見える化でアーカイブ調査を安定化します。
@@ -57,7 +57,7 @@
       })()
     : null;
 
-  const VERSION = '1.0.143';
+  const VERSION = '1.0.144';
   const API = 'https://holodex.net/api/v2';
   const KEY_API = 'npf_holodex_api_key';
   const KEY_YT_API = 'npf_youtube_api_key_local_v1'; // GM local cache; Niji Cloud shares only the separately encrypted v2 credentials
@@ -6920,13 +6920,23 @@
     youtubeLiveClockAdjustCorrection({delta:sign*youtubeLiveClockMini.step});
   }
 
+  function isYoutubePhoneSafariLayout() {
+    if (/iPhone/i.test(navigator.userAgent + ' ' + navigator.platform)) return true;
+    // Desktop website mode can report a Mac UA. Use screen size, not split-view width.
+    const shortSide = Math.min(window.screen?.width, window.screen?.height);
+    return /Macintosh|MacIntel/i.test(navigator.userAgent + ' ' + navigator.platform)
+      && navigator.maxTouchPoints > 1 && shortSide > 0 && shortSide < 700;
+  }
+
   function ensureYoutubeLiveClockMini() {
     const m=youtubeLiveClockMini;
     const watch=location.pathname==='/watch'||
       /^\/live\/[A-Za-z0-9_-]{11}(?:\/|$)/.test(location.pathname);
     const id=watch?currentYoutubeVideoId():'';
-    const host=id&&youtubeVideoElement()?youtubeTimestampPlayerHost():null;
-    const valid=host?.isConnected&&(host.id==='movie_player'||host.classList.contains('html5-video-player'));
+    const phone=isYoutubePhoneSafariLayout();
+    // Mount beside NIJI even before YouTube creates (or replaces) its player.
+    const host=phone?document.documentElement:(id&&youtubeVideoElement()?youtubeTimestampPlayerHost():null);
+    const valid=host?.isConnected&&(phone||host.id==='movie_player'||host.classList.contains('html5-video-player'));
     if(!id||!valid){if(m.host||m.root)youtubeLiveClockMiniDetach();return}
     if(m.root?.isConnected&&m.host===host&&m.videoId===id){youtubeLiveClockMiniRefresh();return}
     youtubeLiveClockMiniDetach();
@@ -7024,7 +7034,7 @@
     });
     correctionClear.addEventListener('click',()=>youtubeLiveClockAdjustCorrection({reset:true}));
     m.root=root;m.host=host;m.videoId=id;m.visible=false;
-    if(/iPhone/i.test(navigator.userAgent)){
+    if(phone){
       // Keep iPhone touches outside the player's gesture handlers.
       const toggle=btn('npf-liveclock-mini-toggle','同期','同期パネルを開閉');
       const rows=[top,bottom,correctionRow];
@@ -7054,7 +7064,8 @@
       };
       expand(false);
       toggle.addEventListener('click',()=>expand(toggle.getAttribute('aria-expanded')!=='true'));
-      document.body.appendChild(root);
+      root.style.setProperty('display','block','important');
+      host.appendChild(root);
       youtubeLiveClockMiniShow(true);
       youtubeLiveClockMiniRefresh();
       return;
@@ -14166,6 +14177,7 @@ e.el.classList.toggle('npf-r-hidden', !show);
     try {
       createShell();
       youtubeLiveClockInitialize();
+      if(isYoutubePhoneSafariLayout())ensureYoutubeLiveClockMini();
       ensureYoutubePanel();
       handleYoutubeNavigation();
       syncYoutubeBroadcastClockFeature();
@@ -14208,12 +14220,13 @@ e.el.classList.toggle('npf-r-hidden', !show);
           const route = `${location.origin}${location.pathname}${location.search}`;
           if (route !== research.collectionRoute) handleResearchNavigation();
         }
+        if(isYoutubePhoneSafariLayout())ensureYoutubeLiveClockMini();
         syncYoutubePanelVisibility();
         updateYoutubePanel();
         syncYoutubeTimestampFeature();
         syncYoutubeBroadcastClockFeature();
         syncYoutubeQuickSeekButtons();
-        ensureYoutubeLiveClockMini();
+        if(!isYoutubePhoneSafariLayout())ensureYoutubeLiveClockMini();
         if (research.holodexPaused || wikiRequestsPaused) updateResearchCooldownDisplay();
       }, 1000);
       ytBootBadge?.remove();
